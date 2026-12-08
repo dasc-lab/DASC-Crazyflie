@@ -439,7 +439,8 @@ class CrazyflieFleet:
             parent = self.clock.visualizer.view.scene
             for low, high in BOXES:
                 dx, dy, dz = high - low
-                prop = scene.visuals.Box(width=dx, height=dy, depth=dz,
+                # VisPy's height is world z and depth is world y.
+                prop = scene.visuals.Box(width=dx, height=dz, depth=dy,
                                          color='tan', parent=parent)
                 prop.transform = STTransform(translate=(low + high) / 2.)
             markers = scene.visuals.Markers(parent=parent)
