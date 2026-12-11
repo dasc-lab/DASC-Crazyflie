@@ -62,8 +62,8 @@ frequency_hz: 20
 seed: 7
 max_speed_m_s: 0.55
 ceiling_m: 2.10
-pair_clearance_m: 0.42
-xy_spacing_m: 0.55
+pair_clearance_m: 0.10
+xy_spacing_m: 0.15
 box_padding_m: 0.20
 workspace_xy:
   - [2.92572, -2.07372]
