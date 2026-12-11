@@ -5,6 +5,7 @@ Run from this directory with NumPy, SciPy, PyYAML and Shapely 2.
     python3 sense_to_act.py --offline --seed 7 --log trial.json --plot allocations.png
     python3 sense_to_act.py --sim --vis null --log sim.json --trace sim.npz --csv sim.csv
     python3 sense_to_act.py --sim --vis vispy --video trial.mp4
+    python3 sense_to_act.py --flight --csv
     python3 sense_to_act.py --flight --log flight.json --csv flight.csv
 
 Seven aircraft serve 16 setpoints. L3 (CF3) and depot D6 are retired.
@@ -16,8 +17,15 @@ to the measured launch pads are outside the 90 s mission clock.
 Sensing and repair are simulated even on hardware.
 The allocator releases repairs only after a Gaussian decision certificate.
 Streaming uses world-frame XYZ velocity in m/s with zero yaw rate.
+Routes reserve horizontal space even at different altitudes. If the direct
+route conflicts, the planner can wait or fly around the other aircraft.
+xy_spacing_m sets the planned centre spacing. The existing measured 3D
+limit is separate. Actual horizontal spacing is reported from the trace.
 
---csv writes one row per aircraft per sample. elapsed_s uses the swarm
+CSV recording is off by default. Use --csv for a timestamped file in the
+current directory, --csv FILE for a chosen path, or --no-csv to turn it off.
+The last CSV option wins. --trace is independent.
+The CSV has one row per aircraft per sample. elapsed_s uses the swarm
 clock. mission_s is the scheduled time during the inspection only.
 XYZ and velocities are in the world frame. During high-level takeoff and
 landing the reference is the target and velocity command fields are blank.
@@ -32,6 +40,7 @@ import argparse
 import csv
 import json
 from contextlib import nullcontext
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -53,6 +62,7 @@ seed: 7
 max_speed_m_s: 0.55
 ceiling_m: 2.10
 pair_clearance_m: 0.42
+xy_spacing_m: 0.55
 box_padding_m: 0.20
 workspace_xy:
   - [2.92572, -2.07372]
@@ -146,6 +156,7 @@ STEPS = HZ * CFG['duration_s']
 MAX_SPEED = CFG['max_speed_m_s']
 PAD = CFG['box_padding_m']
 SPACING = CFG['pair_clearance_m']
+XY_SPACING = max(CFG['xy_spacing_m'], SPACING + .012)
 WORLD = geo.Polygon(CFG['workspace_xy'])
 TOPS = {name: np.array(points) for name, points in CFG['tops'].items()}
 FOOTPRINTS = {name: geo.Polygon(top[:, :2]) for name, top in TOPS.items()}
@@ -197,7 +208,7 @@ def trajectories(source, target):
 
 
 def routes(a, b):
-    """Route in the vertical plane of the chord, with a high bypass for traffic."""
+    """Cross padded boxes along a chord. Both altitude profiles must clear traffic in XY."""
     line = geo.LineString([a[:2], b[:2]])
     if line.length < 1e-9:
         return [leg(a, b)]
@@ -253,6 +264,31 @@ def routes(a, b):
             route[-1] = b
             candidates.append(np.vstack([leg(p, q) for p, q in zip(route, route[1:])]))
     return candidates
+
+
+def lateral_routes(a, b):
+    """Try both sides of the chord, including turns near departure and arrival."""
+    dx, dy = b[:2] - a[:2]
+    length = np.hypot(dx, dy)
+    if length < 1e-9:
+        return
+    normal = np.array([-dy, dx]) / length
+    for fraction, offset in ((.5, .72), (.5, 1.22), (.25, .65), (.75, .65)):
+        for side in (1, -1):
+            via = (1. - fraction) * a + fraction * b
+            via[:2] += side * offset * normal
+            if not WORLD.covers(geo.LineString([a[:2], via[:2], b[:2]])):
+                continue
+            point = geo.Point(via[:2])
+            for footprint, top in SOLIDS:
+                if footprint.distance(point) < PAD + .025:
+                    via[2] = max(via[2], top + PAD + .025)
+            yield np.vstack((routes(a, via)[0], routes(via, b)[0]))
+
+
+@lru_cache(None)
+def detours(source, target):
+    return sorted(lateral_routes(POINTS[source], POINTS[target]), key=len)
 
 
 def closest_between(relative, dimensions=3):
@@ -367,25 +403,50 @@ class Mission:
             self.waiting[s] = 'H'
 
     def reserve(self, i, target, t, latest=STEPS, candidates=None):
-        """Delay departure or pass above traffic. Parked aircraft keep their positions."""
+        """Reserve a route and the final hover against all other aircraft in XY."""
         other = [k for k in range(FLEET_SIZE) if k != i]
         until = max(self.arrival)
+        xy = self.position[:, other, :2]
+        stationary = xy[t, self.arrival[other] <= t]
+
+        def conflict(delta):
+            return np.any(delta[..., 0]**2 + delta[..., 1]**2 < XY_SPACING**2)
+
+        # Every current reservation ends in a hover until another job is booked.
+        if conflict(xy[-1] - POINTS[target][:2]):
+            return False
+
+        def options():
+            if candidates is None:
+                yield from trajectories(self.dest[i], target)
+                yield from detours(self.dest[i], target)
+            else:
+                # A launch pad or an interrupted route can start between waypoints.
+                yield from candidates
+                yield from lateral_routes(self.position[t, i], POINTS[target])
+
         best = None
-        if candidates is None:
-            candidates = trajectories(self.dest[i], target)
-        for route in candidates:
+        for route in options():
+            if t + len(route) > latest or (best is not None and t + len(route) >= best[0]):
+                continue
+            if conflict(route[:, None, :2] - stationary):
+                continue
             for delay in range(0, 5 * HZ + 1, HZ // 5):
                 start, end = t + delay, t + delay + len(route)
                 if end > latest or (best is not None and end >= best[0]):
                     break
-                # Previously reserved motion already respects our current hover.
+                # Check between samples and keep checking the destination after arrival.
                 limit = max(end, until)
-                proposed = np.vstack((self.position[t, i], route,
-                                      np.repeat(route[-1:], limit - end, axis=0)))
-                delta = proposed[:, None] - self.position[start:limit+1, other]
-                if closest_between(delta)[0].min() >= SPACING + .012:
+                proposed = np.vstack((self.position[t, i, :2], route[:, :2],
+                                      np.repeat(route[-1:, :2], limit - end, axis=0)))
+                delta = proposed[:, None] - xy[start:limit+1]
+                if not conflict(delta) and closest_between(delta, 2)[0].min() >= XY_SPACING:
                     best = end, start, route
                     break
+                if start >= until:
+                    break  # All other drones are stationary. Waiting longer cannot help.
+            if best is not None and best[1] == t:
+                break
         if best is None:
             return False
         end, start, route = best
@@ -442,11 +503,12 @@ class Mission:
                 home = HOME[ROBOTS[i]]
                 return STEPS - dwell(s) * HZ - min(map(len, trajectories(s, home)))
 
-            # With three scouts, inspect jobs with longer potential repairs
-            # earlier. Only the service duration is known, not the damage.
+            # Start longer surveys and potential repairs early to leave room
+            # for detours and handoffs. Damage is unknown at dispatch.
             costs = np.array([[travel(i, s) for s in sites] for i in free])
             if role == 'L':
-                costs -= HZ * np.array([JOBS[s]['repair_s'] for s in sites])
+                priority = [1.2 * JOBS[s]['repair_s'] + .25 * JOBS[s]['scan_s'] for s in sites]
+                costs -= np.rint(HZ * np.array(priority)).astype(int)
             # Prioritize a repair if only one aircraft can still return on time.
             for col, s in enumerate(sites):
                 if role == 'R':
@@ -458,8 +520,14 @@ class Mission:
                     if t + travel(i, s) > deadline(i, s):
                         costs[row, col] = 2 * STEPS
             rows, cols = linear_sum_assignment(costs)
-            for row, col in zip(rows, cols):
+            # If a chosen site is blocked in XY, try other available jobs
+            # before sending a free aircraft back to its depot.
+            matches = list(zip(rows, cols))
+            alternatives = sorted(np.ndindex(costs.shape), key=costs.__getitem__)
+            for row, col in matches + alternatives:
                 i, s = free[row], sites[col]
+                if self.available[i] > t or s not in self.waiting or costs[row, col] >= 2 * STEPS:
+                    continue
                 # Leave time for the dwell and the shortest return. A late
                 # job stays pending and the report marks the run incomplete.
                 latest = deadline(i, s)
@@ -516,6 +584,7 @@ class Mission:
                               certified=site in self.decisions, repaired=site in self.repairs)
         returns = [w['home_s'] for w in workload.values()]
         data = dict(seed=self.seed, duration_s=n/HZ, passed=False, drones=drones, pois=pois,
+                    planned_xy_spacing_m=XY_SPACING,
                     sensing_low_s=duty['L'], sensing_high_s=duty['H'], repair_s=duty['R'],
                     concurrent_service_s=float(np.all(self.phase[:n, REPAIRERS] == 'repair', axis=1).sum()/HZ),
                     classified=len(self.decisions), completed_repairs=len(self.repairs),
@@ -533,7 +602,7 @@ class Mission:
         valid = (n == STEPS and len(self.decisions) == len(JOBS) and expected == certified == set(self.repairs)
                  and all(abs(pois[s]['service_s'] - JOBS[s]['repair_s']) < 1e-8 for s in self.repairs)
                  and None not in returns and np.all(self.available <= n)
-                 and near['xyz_m'] >= SPACING and box >= PAD
+                 and near['xyz_m'] >= SPACING and horizontal['xy_m'] >= XY_SPACING - 1e-6 and box >= PAD
                  and p[..., 2].min() > 0 and p[..., 2].max() <= CFG['ceiling_m'])
         data.update(passed=bool(valid), closest_3d=near, closest_horizontal=horizontal,
                     min_pair_m=near['xyz_m'], minimum_pair_m=near['xyz_m'],
@@ -888,6 +957,7 @@ def plot_allocations(path, mission, summary):
     sep.plot(htimes, horizontal, color='#9576B4', lw=1.55, label='Horizontal')
     sep.plot(times, distances, color='#124E68', lw=2.1, label='3D center distance')
     sep.axhline(SPACING, color='#C13938', lw=1.4,ls=(0,(5,3)),label=f'3D limit  {SPACING:.2f} m')
+    sep.axhline(XY_SPACING, color='#8358A7', lw=1.2, ls=(0,(3,3)), label=f'XY target  {XY_SPACING:.2f} m')
     for event, key, color in [(near,'xyz_m','#124E68'), (crossing,'xy_m','#8358A7')]:
         x, y = event['time_s'], event[key]
         sep.scatter(x, y, s=60, facecolor=color,edgecolor='white',linewidth=1.4,zorder=5)
@@ -898,7 +968,7 @@ def plot_allocations(path, mission, summary):
                      arrowprops=dict(arrowstyle='-',color=color,lw=.8,shrinkB=4))
     fig.text(.03,.315,'Closest pair over time',fontsize=15,weight='bold',color=INK)
     lines, names = sep.get_legend_handles_labels()
-    fig.legend([lines[j] for j in (1,0,2)], [names[j] for j in (1,0,2)], ncol=3, frameon=False,
+    fig.legend([lines[j] for j in (1,0,3,2)], [names[j] for j in (1,0,3,2)], ncol=4, frameon=False,
                bbox_to_anchor=(.95,.326),loc='center right',fontsize=10.4,labelcolor=INK,handlelength=2.6)
     fig.text(.03,.013, f"Source   /   {HZ} Hz mission trace, including closest approaches between samples. "
              f"Each curve tracks the smallest distance across all {len(ROBOTS)*(len(ROBOTS)-1)//2} pairs.", fontsize=9.7,color=MUTED)
@@ -994,8 +1064,11 @@ def main():
                         help='write decisions, service and per-ID workload as JSON')
     parser.add_argument('--plot', type=Path, help='write chart.png and the allocation timeline as chart.svg')
     parser.add_argument('--trace', type=Path, help='write measured positions, phases and setpoints as NPZ')
-    parser.add_argument('--csv', type=Path, metavar='FILE',
-                        help='record positions, references, velocity commands and tasks per drone')
+    parser.add_argument('--csv', nargs='?', type=Path, metavar='FILE',
+                        const=Path(datetime.now().strftime('trajectories_%Y%m%d_%H%M%S_%f.csv')),
+                        help='record per-drone trajectories to FILE or a timestamped CSV')
+    parser.add_argument('--no-csv', dest='csv', action='store_const', const=None,
+                        help='disable CSV recording (default)')
     # These options are forwarded to the repository simulator.
     parser.add_argument('--vis', choices=('mpl', 'vispy', 'null'), default='mpl')
     parser.add_argument('--video', help='Crazyswarm simulator video path (vispy backend)')
@@ -1026,6 +1099,8 @@ def main():
     if len({path.resolve() for path in outputs}) != len(outputs):
         parser.error('output paths must be distinct')
     print('  '.join(f'{role}=CF{cf_id}' for role, cf_id in zip(ROBOTS, args.ids)), flush=True)
+    if args.csv:
+        print(f"Recording trajectories to {args.csv.resolve()}", flush=True)
     fleet = None
     if not args.offline:
         options = ['--sim', '--vis', args.vis, '--dt', str(1. / HZ)] if args.sim else []
