@@ -4,15 +4,16 @@
 Run from this directory with NumPy, SciPy, PyYAML and Shapely 2.
     python3 sense_to_act.py --offline --seed 7 --log trial.json --plot allocations.png
     python3 sense_to_act.py --sim --vis null --log sim.json --trace sim.npz --csv sim.csv
+    python3 sense_to_act.py --sim --vis null --ids 1 2 4 6 7 8 9
     python3 sense_to_act.py --sim --vis vispy --video trial.mp4
     python3 sense_to_act.py --flight --csv
     python3 sense_to_act.py --flight --log flight.json --csv flight.csv
 
 Seven aircraft serve 16 setpoints. L3 (CF3) and depot D6 are retired.
 Positions are in metres. Depots are hover positions.
-Simulation and flight use the same crazyflies.yaml. By default, match each
-depot to the closest available launch pad in XY. Override with --ids in
-L1 L2 L4 H1 H2 R1 R2 order. Takeoff, transfer to the depots and return
+Simulation and flight match depots to launch pads in crazyflies.yaml by XY.
+--ids selects the aircraft in any order. Only --role-ids fixes the mapping
+in L1 L2 L4 H1 H2 R1 R2 order. Takeoff, transfer to the depots and return
 to the measured launch pads are outside the 90 s mission clock.
 Sensing and repair are simulated even on hardware.
 The allocator releases repairs only after a Gaussian decision certificate.
@@ -180,9 +181,14 @@ def norm(vector):
     return np.linalg.norm(vector, axis=-1)
 
 
-def default_ids():
-    """Assign the roles by pad location, independent of YAML row order."""
+def default_ids(selected=None):
+    """Match the selected aircraft to depots by pad location, regardless of ID order."""
     config = yaml.safe_load(CRAZYFLIES_YAML.read_text())['crazyflies']
+    if selected is not None:
+        config = [cf for cf in config if cf['id'] in selected]
+        missing = set(selected) - {cf['id'] for cf in config}
+        if missing:
+            raise ValueError(f"IDs missing from {CRAZYFLIES_YAML.name}: {sorted(missing)}")
     xy = np.array([cf['initialPosition'][:2] for cf in config])
     _, order = linear_sum_assignment(norm(HOMES[:, None, :2] - xy))
     return [int(config[j]['id']) for j in order]
@@ -463,14 +469,20 @@ class Mission:
         """Reserve paths from the launch columns or a mid-mission stop to the depots."""
         plan = Mission(self.seed)
         plan.position[:] = start
-        for i, home in enumerate(HOMES):
-            if norm(start[i] - home) < 1e-8:
-                continue
-            chord = geo.LineString([start[i, :2], home[:2]])
-            if chord.length > 1e-9 and not WORLD.covers(chord):
+        pending = [i for i, home in enumerate(HOMES) if norm(start[i] - home) >= 1e-8]
+        while pending:
+            blocked = []
+            for i in pending:
+                chord = geo.LineString([start[i, :2], HOMES[i, :2]])
+                if chord.length > 1e-9 and not WORLD.covers(chord):
+                    return None
+                if not plan.reserve(i, HOME[ROBOTS[i]], 0, candidates=routes(start[i], HOMES[i])):
+                    blocked.append(i)
+            # A drone that looked parked on another drone's route may now
+            # have a departure time. Retry only if a reservation changed.
+            if len(blocked) == len(pending):
                 return None
-            if not plan.reserve(i, HOME[ROBOTS[i]], 0, candidates=routes(start[i], home)):
-                return None
+            pending = blocked
         return plan.position[:max(plan.arrival)+1]
 
     def return_plan(self):
@@ -768,7 +780,9 @@ class CrazyflieFleet:
         hover = np.column_stack([self.pads[:, :2], HOMES[:, 2]])
         self.approach = mission.depot_path(hover)
         if self.approach is None:
-            raise RuntimeError("No collision-free route to the depots for this ID order")
+            if self.recorder:
+                self.recorder.record(self.time(), 'preflight', self.pads, HOMES)
+            raise RuntimeError(self.depot_failure())
         self.approach_step = 0
         colors = {'L': (.86, .15, .19), 'H': (1., .77, .12), 'R': (.09, .67, .39)}
         for cf, robot in zip(self.cfs, ROBOTS):
@@ -780,6 +794,21 @@ class CrazyflieFleet:
             cf.takeoff(targetHeight=float(home[2]), duration=2.5)
         self.wait_high_level(3., 'takeoff', hover)
         self.transfer_to(len(self.approach) - 1)
+
+    def depot_failure(self):
+        """Explain a failed reservation using the measured poses, before takeoff."""
+        xy = self.pads[:, :2]
+        for cf, point in zip(self.cfs, xy):
+            if not WORLD.covers(geo.Point(point)):
+                return (f"CF{cf.id} measured at ({point[0]:.4f}, {point[1]:.4f}) m is "
+                        f"{geo.Point(point).distance(WORLD):.4f} m outside the workspace")
+        gaps = norm(xy[PAIR_I] - xy[PAIR_J])
+        k = gaps.argmin()
+        if gaps[k] < XY_SPACING:
+            return (f"CF{self.cfs[PAIR_I[k]].id} and CF{self.cfs[PAIR_J[k]].id} start "
+                    f"{gaps[k]:.3f} m apart in XY, below the {XY_SPACING:.3f} m target")
+        mapping = ', '.join(f"CF{cf.id} → {HOME[r]}" for cf, r in zip(self.cfs, ROBOTS))
+        return f"Depot transfer blocked for {mapping}. Check measured pad positions and role assignments."
 
     def transfer_to(self, end):
         """Reverse the executed approach to return to each original launch column."""
@@ -1057,8 +1086,11 @@ def main():
                       help='run the ideal single-integrator model')
     mode.add_argument('--sim', action='store_true', help='run the Crazyswarm simulator')
     mode.add_argument('--flight', action='store_true', help='connect to the launched lab fleet')
-    parser.add_argument('--ids', type=int, nargs=FLEET_SIZE, metavar='ID',
-                        help='override automatic pad matching in L1 L2 L4 H1 H2 R1 R2 order')
+    roster = parser.add_mutually_exclusive_group()
+    roster.add_argument('--ids', type=int, nargs=FLEET_SIZE, metavar='ID',
+                        help='select aircraft in any order and match their YAML pads to depots')
+    roster.add_argument('--role-ids', type=int, nargs=FLEET_SIZE, metavar='ID',
+                        help='assign IDs explicitly in L1 L2 L4 H1 H2 R1 R2 order')
     parser.add_argument('--seed', type=int, default=CFG['seed'])
     parser.add_argument('--log', type=Path,
                         help='write decisions, service and per-ID workload as JSON')
@@ -1073,14 +1105,21 @@ def main():
     parser.add_argument('--vis', choices=('mpl', 'vispy', 'null'), default='mpl')
     parser.add_argument('--video', help='Crazyswarm simulator video path (vispy backend)')
     args = parser.parse_args()
-    if args.ids is None:
+    if args.role_ids is not None:
+        args.ids = args.role_ids
+    elif args.offline and not CRAZYFLIES_YAML.is_file():
         # Keep the ideal model usable as a standalone script outside ROS.
-        if args.offline and not CRAZYFLIES_YAML.is_file():
-            args.ids = (4, 7, 8, 6, 2, 9, 1)
-        else:
-            args.ids = default_ids()
+        lab_ids = (4, 7, 8, 6, 2, 9, 1)
+        if args.ids is not None and set(args.ids) != set(lab_ids):
+            parser.error('use --role-ids for custom IDs without crazyflies.yaml')
+        args.ids = lab_ids
+    else:
+        try:
+            args.ids = default_ids(args.ids)
+        except ValueError as exc:
+            parser.error(str(exc))
     if len(set(args.ids)) != FLEET_SIZE or any(i < 0 or i > 255 for i in args.ids):
-        parser.error(f'--ids requires {FLEET_SIZE} distinct radio IDs in [0, 255]')
+        parser.error(f'expected {FLEET_SIZE} distinct radio IDs in [0, 255]')
     if args.seed < 0:
         parser.error('seed must be nonnegative')
     if args.video and not (args.sim and args.vis == 'vispy'):
