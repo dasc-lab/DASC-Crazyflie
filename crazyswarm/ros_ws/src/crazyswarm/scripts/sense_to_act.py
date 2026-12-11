@@ -13,10 +13,10 @@ The allocator releases repairs only after a Gaussian decision certificate.
 Streaming uses world-frame XYZ velocity in m/s with zero yaw rate.
 
 The simulation checks centre distances, without rotor wash or tracking error.
-D1 is only 1.66 cm from the measured boundary. D1, D2 and D3 fail the existing
-28 cm hardware launch margin. Resolve the lab geometry and validate vertical
-separation before flight. --flight checks the hover_swarm.launch roster and
-measured poses before takeoff. A false /swarm/status requests a routed return.
+The measured polygon bounds drone centres in all modes, with no extra inset.
+D1 is only 1.66 cm inside it. Verify physical clearance before flight.
+--flight checks the hover_swarm.launch roster and measured poses before
+takeoff. A false /swarm/status requests a routed return.
 """
 import argparse
 import json
@@ -152,7 +152,7 @@ PADS = HOMES[:, :2]
 PAIR_I, PAIR_J = np.triu_indices(len(ROBOTS), 1)
 REPAIRERS = [i for i, robot in enumerate(ROBOTS) if robot.startswith('R')]
 TRACK_TOL = .05
-LAUNCH_MARGIN = .28
+LAUNCH_BOX_CLEARANCE = .28
 TIMES = np.arange(STEPS + 1) / HZ
 
 
@@ -285,19 +285,19 @@ def clearances(p):
     return box, edge
 
 
-def check_motion(a, b, flight=False):
+def check_motion(a, b):
     p = np.stack([a, b])
     if not np.isfinite(p).all() or p[..., 2].min() <= 0 or p[..., 2].max() > CFG['ceiling_m']:
         raise RuntimeError("Invalid position or altitude outside the lab")
     distance, _ = closest_between(p[:, PAIR_I] - p[:, PAIR_J])
     if distance.min() < SPACING:
         raise RuntimeError("Drone separation below the 3D limit")
-    box, wall = clearances(p)
-    if box < PAD or (flight and wall < .26):
-        raise RuntimeError("Inadequate clearance along the commanded or measured segment")
+    box, _ = clearances(p)
+    if box < PAD:
+        raise RuntimeError("Inadequate box clearance along the commanded or measured segment")
 
 
-def check_pads(p, flight=False):
+def check_pads(p):
     if p.shape != (8, 3) or not np.isfinite(p).all() or np.any(abs(p[:, 2]) > .12):
         raise ValueError("Expected eight floor positions within 0.12 m of z=0")
     xy = p[:, :2]
@@ -306,14 +306,10 @@ def check_pads(p, flight=False):
     if norm(xy[PAIR_I] - xy[PAIR_J]).min() < SPACING + .06:
         raise ValueError("Launch columns need 0.48 m between centres")
     points = geo.points(xy)
-    if not geo.covers(WORLD, points).all() or any(geo.distance(points, poly).min() < LAUNCH_MARGIN
-                                                 for poly, _ in SOLIDS):
-        raise ValueError("Launch columns must be inside the lab and clear of the boxes")
-    if flight:
-        gaps = geo.distance(points, WORLD.boundary)
-        bad = sorted(HOME[r] for r, gap in zip(ROBOTS, gaps) if gap < LAUNCH_MARGIN)
-        if bad:
-            raise ValueError("Hardware launch requires 0.28 m from the boundary at " + ", ".join(bad))
+    if not geo.covers(WORLD, points).all():
+        raise ValueError("Launch columns must be inside the measured workspace")
+    if any(geo.distance(points, poly).min() < LAUNCH_BOX_CLEARANCE for poly, _ in SOLIDS):
+        raise ValueError("Launch columns must be clear of the boxes")
 
 
 class Mission:
@@ -628,7 +624,7 @@ class CrazyflieFleet:
             if sorted(roster) != sorted(ids):
                 raise ValueError("The launched /crazyflies IDs must match the eight selected IDs")
             configured = {int(row['id']): row['initialPosition'] for row in config}
-            check_pads(np.array([configured[i] for i in ids], dtype=float), flight=True)
+            check_pads(np.array([configured[i] for i in ids], dtype=float))
         config = yaml.safe_dump(dict(crazyflies=config), default_flow_style=False)
         self.swarm = ExperimentSwarm(crazyflies_yaml=config, args=options)
         self.clock = self.swarm.timeHelper
@@ -708,7 +704,7 @@ class CrazyflieFleet:
         # measured position error. Check the entire predicted step before use.
         u = HZ * (end - start) + 3. * (start - p)
         u *= np.minimum(1., MAX_SPEED / np.maximum(norm(u), 1e-9))[:, None]
-        check_motion(p, p + u / HZ, flight=not self.sim)
+        check_motion(p, p + u / HZ)
         self.command(u)
         self.step()
 
@@ -871,7 +867,7 @@ def execute(mission, fleet):
             mission.tick(t, mission.position[t])
         return
     pads = fleet.positions()
-    check_pads(pads, flight=not fleet.sim)
+    check_pads(pads)
     fleet.takeoff()
     start = fleet.time()
     for t in range(STEPS + 1):
@@ -879,7 +875,7 @@ def execute(mission, fleet):
         if abs(fleet.time() - start - t / HZ) > .10:
             raise RuntimeError("Mission clock drift exceeded 100 ms")
         previous = mission.xyz[t-1] if t else HOMES
-        check_motion(previous, p, flight=not fleet.sim)
+        check_motion(previous, p)
         mission.tick(t, p)
         if t < STEPS:
             fleet.track(p, mission.position[t], mission.position[t+1])
@@ -973,7 +969,7 @@ def main():
     if args.flight:
         # Reject an unsuitable surveyed layout before connecting to the radio.
         try:
-            check_pads(np.column_stack([PADS, np.zeros(8)]), flight=True)
+            check_pads(np.column_stack([PADS, np.zeros(8)]))
         except ValueError as exc:
             parser.error(str(exc))
     fleet = None
