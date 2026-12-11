@@ -20,8 +20,9 @@ The allocator releases repairs only after a Gaussian decision certificate.
 Streaming uses world-frame XYZ velocity in m/s with zero yaw rate.
 Routes reserve horizontal space even at different altitudes. If the direct
 route conflicts, the planner can wait or fly around the other aircraft.
-xy_spacing_m sets the planned centre spacing. The existing measured 3D
-limit is separate. Actual horizontal spacing is reported from the trace.
+xy_spacing_m sets the planned centre spacing. A transfer starting closer
+can open that gap without first reaching the target. It must preserve the
+initial gap and respect pair_clearance_m. The trace reports actual spacing.
 
 CSV recording is off by default. Use --csv for a timestamped file in the
 current directory, --csv FILE for a chosen path, or --no-csv to turn it off.
@@ -33,7 +34,7 @@ landing the reference is the target and velocity command fields are blank.
 
 The simulation checks centre distances, without rotor wash or tracking error.
 The measured polygon bounds drone centres in all modes, with no extra inset.
-D1 is only 1.66 cm inside it. Verify physical clearance before flight.
+The hover depots are at least 20 cm inside. Landings use the measured pads.
 Launch hover_swarm.launch before --flight. A false /swarm/status requests
 a routed return.
 """
@@ -62,9 +63,11 @@ frequency_hz: 20
 seed: 7
 max_speed_m_s: 0.55
 ceiling_m: 2.10
-pair_clearance_m: 0.10
-xy_spacing_m: 0.15
+pair_clearance_m: 0.40
+xy_spacing_m: 0.50
 box_padding_m: 0.20
+roof_margin_m: 0.10
+side_margin_m: 0.06
 workspace_xy:
   - [2.92572, -2.07372]
   - [2.92216, -0.12901]
@@ -120,14 +123,15 @@ setpoints_xyz:
   S14: [0.823988, -0.0862355, 0.619689]
   S15: [1.23176, -1.63652, 0.635873]
   S16: [1.84011, -0.783461, 0.646618]
+# Hover above the pads measured in the 04:22:43 run. Z is the flight height.
 depots_xyz:
-  D1: [-0.686992, -2.05291, 0.778665]
-  D2: [0.191813, -2.03169, 0.719463]
-  D3: [0.951712, -2.12134, 0.758511]
-  D4: [2.34221, -0.324876, 0.758978]
-  D5: [2.40363, 0.37305, 0.786357]
-  D7: [-2.10139, 1.44523, 0.589171]
-  D8: [-2.25087, 0.00793249, 0.66425]
+  D1: [-0.523, -1.820, 0.778665]
+  D2: [0.154, -1.925, 0.719463]
+  D3: [0.979, -1.973, 0.758511]
+  D4: [2.301, -0.312, 0.758978]
+  D5: [2.578, 0.318, 0.786357]
+  D7: [-2.183, 1.442, 0.589171]
+  D8: [-2.207, 0.019, 0.66425]
 home: {L1: D1, L2: D3, L4: D7, H1: D2, H2: D5, R1: D8, R2: D4}
 
 # Acquisition blocks and service times in seconds. An inconclusive survey goes
@@ -156,6 +160,8 @@ HZ = CFG['frequency_hz']
 STEPS = HZ * CFG['duration_s']
 MAX_SPEED = CFG['max_speed_m_s']
 PAD = CFG['box_padding_m']
+ROOF = PAD + CFG['roof_margin_m']
+SIDE = PAD + CFG['side_margin_m']
 SPACING = CFG['pair_clearance_m']
 XY_SPACING = max(CFG['xy_spacing_m'], SPACING + .012)
 WORLD = geo.Polygon(CFG['workspace_xy'])
@@ -199,8 +205,10 @@ def leg(a, b):
     distance = norm(b - a)
     if distance < 1e-9:
         return np.empty((0, 3))
-    ramp = min(.55, distance / MAX_SPEED)
-    ticks = int(np.ceil((distance / MAX_SPEED + ramp) * HZ))
+    # Short pad transfers use a triangular profile with the same acceleration
+    # as a long leg, instead of trying to reach full speed in a few centimetres.
+    ramp = min(.55, np.sqrt(.55 * distance / MAX_SPEED))
+    ticks = int(np.ceil(max(2 * ramp, distance / MAX_SPEED + ramp) * HZ))
     duration = ticks / HZ
     t = np.arange(1, ticks + 1) / HZ
     travelled = np.where(t < ramp, t ** 2 / (2 * ramp), t - ramp / 2)
@@ -225,22 +233,28 @@ def routes(a, b):
     # Keep the actual measured quadrilateral orientations, including the black box.
     barriers = []
     for footprint, z in SOLIDS:
-        crossing = line.intersection(footprint.buffer(PAD + .012, quad_segs=32))
+        # Allow for tracking error on both sides of a crossing. Only trim
+        # the extra side margin where a measured setpoint is closer (S15).
+        radius = SIDE
+        for point in (a, b):
+            if point[2] < z + ROOF:
+                radius = min(radius, footprint.distance(geo.Point(point[:2])) - .001)
+        crossing = line.intersection(footprint.buffer(max(PAD, radius), quad_segs=32))
         if crossing.is_empty:
             continue
         left, right = sorted(line.project(geo.Point(q)) for q in (crossing.coords[0], crossing.coords[-1]))
-        barriers.append((left, right, z + PAD + .02))
-    nodes = [(0., a[2])]
+        barriers.append((left, right, z + ROOF))
+    nodes = []
     for left, right, height in sorted(barriers):
         nodes.extend([(left, height), (right, height)])
-    nodes.append((line.length, b[2]))
-    nodes.sort()
+    # Keep the real endpoints even when a stop is directly over a box.
+    nodes = [(0., a[2]), *sorted(nodes), (line.length, b[2])]
 
     def visible(left, right):
         x, z = left
         y, w = right
-        if y <= x:
-            return False
+        if y == x:
+            return x == 0. or x == line.length
         for start, stop, height in barriers:
             if y <= start or x >= stop:
                 continue
@@ -287,8 +301,8 @@ def lateral_routes(a, b):
                 continue
             point = geo.Point(via[:2])
             for footprint, top in SOLIDS:
-                if footprint.distance(point) < PAD + .025:
-                    via[2] = max(via[2], top + PAD + .025)
+                if footprint.distance(point) < SIDE + .005:
+                    via[2] = max(via[2], top + ROOF + .005)
             yield np.vstack((routes(a, via)[0], routes(via, b)[0]))
 
 
@@ -333,13 +347,21 @@ def clearances(p):
     legs = geo.points(a)
     if moving.any():
         legs[moving] = geo.linestrings(np.stack([a[moving], b[moving]], axis=1))
-    if not geo.covers(WORLD, legs).all():
-        raise RuntimeError("Centre path leaves the measured workspace")
+    inside = geo.covers(WORLD, legs)
+    if not inside.all():
+        k, i = np.argwhere(~inside)[0]
+        raise RuntimeError(f"{ROBOTS[i]} leaves the workspace near "
+                           f"({b[k,i,0]:.3f}, {b[k,i,1]:.3f}) m")
     # The lower endpoint altitude and the planar distance give a conservative
     # lower bound, even when their minima occur at different times.
     low = np.minimum(p[:-1, :, 2], p[1:, :, 2])
-    box = min(float(np.hypot(geo.distance(legs, poly), np.maximum(0., low-z)).min())
-              for poly, z in SOLIDS)
+    gaps = np.stack([np.hypot(geo.distance(legs, poly), np.maximum(0., low-z))
+                     for poly, z in SOLIDS])
+    box = float(gaps.min())
+    if box < PAD:
+        j, _, i = np.unravel_index(gaps.argmin(), gaps.shape)
+        raise RuntimeError(f"{ROBOTS[i]} clearance to {list(TOPS)[j]} is "
+                           f"{box:.3f} m (minimum {PAD:.3f} m)")
     edge = float(geo.distance(legs, WORLD.boundary).min())
     return box, edge
 
@@ -350,10 +372,10 @@ def check_motion(a, b):
         raise RuntimeError("Invalid position or altitude outside the lab")
     distance, _ = closest_between(p[:, PAIR_I] - p[:, PAIR_J])
     if distance.min() < SPACING:
-        raise RuntimeError("Drone separation below the 3D limit")
-    box, _ = clearances(p)
-    if box < PAD:
-        raise RuntimeError("Inadequate box clearance along the commanded or measured segment")
+        k = distance.argmin()
+        raise RuntimeError(f"{ROBOTS[PAIR_I[k]]}/{ROBOTS[PAIR_J[k]]} separation is "
+                           f"{distance.min():.3f} m (minimum {SPACING:.3f} m)")
+    clearances(p)
 
 
 class Mission:
@@ -413,10 +435,17 @@ class Mission:
         other = [k for k in range(FLEET_SIZE) if k != i]
         until = max(self.arrival)
         xy = self.position[:, other, :2]
-        stationary = xy[t, self.arrival[other] <= t]
+        parked = self.arrival[other] <= t
+        stationary = xy[t, parked]
+        spacing = np.full(len(other), XY_SPACING)
+        if candidates is not None:
+            # An initially close pair may separate on its way to the depots.
+            # Never plan to squeeze it further or relax spacing for other pairs.
+            gaps = norm(self.position[t, i, :2] - xy[t])
+            spacing = np.clip(gaps, SPACING, XY_SPACING)
 
-        def conflict(delta):
-            return np.any(delta[..., 0]**2 + delta[..., 1]**2 < XY_SPACING**2)
+        def conflict(delta, limits=spacing):
+            return np.any(delta[..., 0]**2 + delta[..., 1]**2 < limits**2 - 1e-12)
 
         # Every current reservation ends in a hover until another job is booked.
         if conflict(xy[-1] - POINTS[target][:2]):
@@ -435,7 +464,7 @@ class Mission:
         for route in options():
             if t + len(route) > latest or (best is not None and t + len(route) >= best[0]):
                 continue
-            if conflict(route[:, None, :2] - stationary):
+            if conflict(route[:, None, :2] - stationary, spacing[parked]):
                 continue
             for delay in range(0, 5 * HZ + 1, HZ // 5):
                 start, end = t + delay, t + delay + len(route)
@@ -446,7 +475,7 @@ class Mission:
                 proposed = np.vstack((self.position[t, i, :2], route[:, :2],
                                       np.repeat(route[-1:, :2], limit - end, axis=0)))
                 delta = proposed[:, None] - xy[start:limit+1]
-                if not conflict(delta) and closest_between(delta, 2)[0].min() >= XY_SPACING:
+                if not conflict(delta) and np.all(closest_between(delta, 2)[0] >= spacing - 1e-12):
                     best = end, start, route
                     break
                 if start >= until:
@@ -485,9 +514,9 @@ class Mission:
             pending = blocked
         return plan.position[:max(plan.arrival)+1]
 
-    def return_plan(self):
-        past = self.position[:max(0, self.last)+1]
-        path = self.depot_path(past[-1])
+    def return_plan(self, measured):
+        past = self.position[:self.last+1]
+        path = self.depot_path(measured)
         return past[::-1] if path is None else path
 
     def complete(self, i, t):
@@ -565,9 +594,12 @@ class Mission:
         if t:
             for i in np.flatnonzero(self.work_end == t):
                 self.complete(i, t)
-        if t < STEPS:
-            for role in ('L', 'H', 'R'):
-                self.dispatch(role, t)
+            if t < STEPS:
+                self.dispatch_ready(t)
+
+    def dispatch_ready(self, t):
+        for role in ('L', 'H', 'R'):
+            self.dispatch(role, t)
 
     def summary(self, ids):
         """Report only executed intervals. Never count outstanding reservations."""
@@ -734,6 +766,10 @@ class CrazyflieFleet:
                     super().emergency_land()
 
         self.sim = sim
+        self.takeoff_complete = False
+        self.next_step = None
+        self.last_error = None
+        self.error_rate = np.zeros_like(HOMES)
         self.recovering = False
         self.recorder = None
         self.swarm = ExperimentSwarm(crazyflies_yaml=str(CRAZYFLIES_YAML), args=options)
@@ -793,7 +829,9 @@ class CrazyflieFleet:
         for cf, home in zip(self.cfs, HOMES):
             cf.takeoff(targetHeight=float(home[2]), duration=2.5)
         self.wait_high_level(3., 'takeoff', hover)
+        self.takeoff_complete = True
         self.transfer_to(len(self.approach) - 1)
+        self.settle(HOMES, 'to_depot')
 
     def depot_failure(self):
         """Explain a failed reservation using the measured poses, before takeoff."""
@@ -804,9 +842,9 @@ class CrazyflieFleet:
                         f"{geo.Point(point).distance(WORLD):.4f} m outside the workspace")
         gaps = norm(xy[PAIR_I] - xy[PAIR_J])
         k = gaps.argmin()
-        if gaps[k] < XY_SPACING:
+        if gaps[k] < SPACING:
             return (f"CF{self.cfs[PAIR_I[k]].id} and CF{self.cfs[PAIR_J[k]].id} start "
-                    f"{gaps[k]:.3f} m apart in XY, below the {XY_SPACING:.3f} m target")
+                    f"{gaps[k]:.3f} m apart in XY, below the {SPACING:.3f} m minimum")
         mapping = ', '.join(f"CF{cf.id} → {HOME[r]}" for cf, r in zip(self.cfs, ROBOTS))
         return f"Depot transfer blocked for {mapping}. Check measured pad positions and role assignments."
 
@@ -825,10 +863,30 @@ class CrazyflieFleet:
             cf.cmdVelocityWorld(xyz, yawRate=0.)
 
     def step(self):
-        self.clock.sleepForRate(HZ)
+        if self.sim:
+            self.clock.sleepForRate(HZ)
+            return
+        # A missed ROS rate deadline must not compress the next few setpoints.
+        now = self.time()
+        if self.next_step is None or now - self.next_step > .5 / HZ:
+            self.next_step = now
+        self.next_step += 1. / HZ
+        self.clock.sleep(self.next_step - now)
+
+    def settle(self, goal, stage):
+        # Let short transfers brake before starting the mission or handing
+        # control back to the onboard landing trajectory. No arrival gate.
+        for _ in range(HZ // 2):
+            self.track(self.positions(), goal, goal, stage)
 
     def land(self):
         self.transfer_to(0)
+        # A stop during onboard takeoff must not command a climb back to
+        # hover height. Only brake if we have actually been streaming.
+        if self.takeoff_complete:
+            self.settle(self.approach[0], 'to_pad')
+        # A later return request is already being fulfilled by this descent.
+        self.recovering = True
         # Explicit handoff from streaming to onboard high-level commands.
         self.command(np.zeros_like(HOMES))
         for cf in self.cfs:
@@ -851,11 +909,22 @@ class CrazyflieFleet:
             self.recorder.record(self.time(), 'landed', self.positions(), goals)
 
     def track(self, p, start, end, stage='recovery', mission=None, tick=None):
-        # Single integrator with feedforward velocity and feedback on the
-        # measured position error. Check the entire predicted step before use.
-        u = HZ * (end - start) + 3. * (start - p)
+        # Damp overshoot when the reference brakes but the aircraft is still
+        # moving. Filter the error derivative to reduce motion capture noise.
+        error = start - p
+        if self.last_error is None:
+            self.error_rate.fill(0.)
+        else:
+            self.error_rate = .5 * self.error_rate + .5 * HZ * (error - self.last_error)
+        self.last_error = error
+        u = HZ * (end - start) + 3. * error + .5 * self.error_rate
         u *= np.minimum(1., MAX_SPEED / np.maximum(norm(u), 1e-9))[:, None]
-        check_motion(p, p + u / HZ)
+        try:
+            check_motion(p, p + u / HZ)
+        except RuntimeError:
+            if self.recorder:
+                self.recorder.record(self.time(), 'blocked', p, start, mission=mission, tick=tick)
+            raise
         self.command(u)
         if self.recorder:
             self.recorder.record(self.time(), stage, p, start, u, mission, tick)
@@ -868,14 +937,20 @@ class CrazyflieFleet:
         self.recovering = True
         print("Returning to the launch pads.", flush=True)
         self.command(np.zeros_like(HOMES))
-        path = mission.return_plan()
-        index = 0
+        # A stop during takeoff/transfer only reverses the part already flown.
+        returning = mission.last >= 0 and self.approach_step == len(self.approach) - 1
         while True:
             try:
-                while index+1 < len(path):
-                    if not np.array_equal(path[index], path[index+1]):
-                        self.track(self.positions(), path[index], path[index+1])
-                    index += 1
+                if returning:
+                    # Replan from the latest measured poses after any hold.
+                    p = self.positions()
+                    check_motion(p, p)
+                    path = mission.return_plan(p)
+                    self.last_error = None
+                    for start, end in zip(path, path[1:]):
+                        if not np.array_equal(start, end):
+                            self.track(self.positions(), start, end)
+                    returning = False
                 self.land()
                 return
             except SwarmShutdown:
@@ -884,6 +959,7 @@ class CrazyflieFleet:
                 if self.sim:
                     raise
                 print("Holding for fresh poses and a clear return path: {}".format(exc), flush=True)
+                self.last_error = None
                 for _ in range(HZ):
                     self.command(np.zeros_like(HOMES))
                     self.step()
@@ -1009,6 +1085,8 @@ def plot_allocations(path, mission, summary):
 
 def execute(mission, fleet, recorder=None):
     """Advance the scheduler once per feedback sample, in all three modes."""
+    # Build the first reservations on the ground, before velocity streaming.
+    mission.dispatch_ready(0)
     if fleet is None:
         for t in range(STEPS + 1):
             mission.tick(t, mission.position[t])
@@ -1022,7 +1100,12 @@ def execute(mission, fleet, recorder=None):
     for t in range(STEPS + 1):
         p = fleet.positions()
         previous = mission.xyz[t-1] if t else p
-        check_motion(previous, p)
+        try:
+            check_motion(previous, p)
+        except RuntimeError:
+            if recorder:
+                recorder.record(fleet.time(), 'blocked', p, mission.position[t], mission=mission, tick=t)
+            raise
         mission.tick(t, p)
         if t < STEPS:
             fleet.track(p, mission.position[t], mission.position[t+1], 'mission', mission, t)
@@ -1050,6 +1133,7 @@ def run(fleet, seed, ids, log=None, plot=None, trace=None, csv_file=None):
         if isinstance(exc, OperatorStop):
             result = 'operator_stop'
         if fleet:
+            print(f"Mission stopped: {exc}", flush=True)
             fleet.recover(mission)
         if not isinstance(exc, OperatorStop):
             raise
