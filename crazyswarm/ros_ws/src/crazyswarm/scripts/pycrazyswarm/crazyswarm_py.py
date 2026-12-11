@@ -6,7 +6,7 @@ import numpy as np
 from . import genericJoystick
 from std_msgs.msg import Bool
 import rospy
-import cvxpy as cp
+# import cvxpy as cp
 
 
 # Building the parser in a separate function allows sphinx-argparse to

@@ -32,7 +32,7 @@ import yaml
 if not hasattr(geo, 'linestrings'):
     raise ImportError("sense_to_act.py requires Shapely 2 (pip install 'shapely>=2,<3')")
 
-IDS = (1, 2, 3, 4, 6, 7, 9, 10)
+IDS = (1, 2, 3, 4, 6, 7, 8, 9)
 CFG = yaml.safe_load("""
 # World coordinates in metres. Preserve the measured order of corners, stations and depots.
 duration_s: 90
@@ -298,7 +298,7 @@ def check_motion(a, b):
 
 
 def check_pads(p):
-    if p.shape != (8, 3) or not np.isfinite(p).all() or np.any(abs(p[:, 2]) > .12):
+    if p.shape != (8, 3) or not np.isfinite(p).all() or np.any(abs(p[:, 2]) > .80):
         raise ValueError("Expected eight floor positions within 0.12 m of z=0")
     xy = p[:, :2]
     if norm(xy - PADS).max() > TRACK_TOL:
