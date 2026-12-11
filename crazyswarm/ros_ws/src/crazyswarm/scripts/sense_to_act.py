@@ -3,18 +3,24 @@
 
 Run from this directory with NumPy, SciPy, PyYAML and Shapely 2.
     python3 sense_to_act.py --offline --seed 7 --log trial.json --plot allocations.png
-    python3 sense_to_act.py --sim --vis null --log sim.json --trace sim.npz
+    python3 sense_to_act.py --sim --vis null --log sim.json --trace sim.npz --csv sim.csv
     python3 sense_to_act.py --sim --vis vispy --video trial.mp4
-    python3 sense_to_act.py --flight --log flight.json
+    python3 sense_to_act.py --flight --log flight.json --csv flight.csv
 
-The 16 sites are aircraft setpoints in metres. Depots are hover positions.
+Seven aircraft serve 16 setpoints. L3 (CF3) and depot D6 are retired.
+Positions are in metres. Depots are hover positions.
 Simulation and flight use the same crazyflies.yaml. By default, match each
 depot to the closest available launch pad in XY. Override with --ids in
-L1 L2 L3 L4 H1 H2 R1 R2 order. Takeoff, transfer to the depots and return
+L1 L2 L4 H1 H2 R1 R2 order. Takeoff, transfer to the depots and return
 to the measured launch pads are outside the 90 s mission clock.
 Sensing and repair are simulated even on hardware.
 The allocator releases repairs only after a Gaussian decision certificate.
 Streaming uses world-frame XYZ velocity in m/s with zero yaw rate.
+
+--csv writes one row per aircraft per sample. elapsed_s uses the swarm
+clock. mission_s is the scheduled time during the inspection only.
+XYZ and velocities are in the world frame. During high-level takeoff and
+landing the reference is the target and velocity command fields are blank.
 
 The simulation checks centre distances, without rotor wash or tracking error.
 The measured polygon bounds drone centres in all modes, with no extra inset.
@@ -23,7 +29,9 @@ Launch hover_swarm.launch before --flight. A false /swarm/status requests
 a routed return.
 """
 import argparse
+import csv
 import json
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 
@@ -107,10 +115,9 @@ depots_xyz:
   D3: [0.951712, -2.12134, 0.758511]
   D4: [2.34221, -0.324876, 0.758978]
   D5: [2.40363, 0.37305, 0.786357]
-  D6: [2.38962, 1.1882, 0.751659]
   D7: [-2.10139, 1.44523, 0.589171]
   D8: [-2.25087, 0.00793249, 0.66425]
-home: {L1: D1, L2: D3, L3: D6, L4: D7, H1: D2, H2: D5, R1: D8, R2: D4}
+home: {L1: D1, L2: D3, L4: D7, H1: D2, H2: D5, R1: D8, R2: D4}
 
 # Acquisition blocks and service times in seconds. An inconclusive survey goes
 # to a high sensor. Damage is hidden from dispatch and used to sample observations.
@@ -148,6 +155,7 @@ TARGETS = {key: np.array(v) for key, v in CFG['setpoints_xyz'].items()}
 DEPOTS = {key: np.array(v) for key, v in CFG['depots_xyz'].items()}
 HOME = CFG['home']
 ROBOTS = list(HOME)
+FLEET_SIZE = len(ROBOTS)
 POINTS = {**DEPOTS, **TARGETS}
 JOBS = CFG['jobs']
 PRIOR = CFG['prior']
@@ -162,7 +170,7 @@ def norm(vector):
 
 
 def default_ids():
-    """Assign the eight roles by pad location, independent of YAML row order."""
+    """Assign the roles by pad location, independent of YAML row order."""
     config = yaml.safe_load(CRAZYFLIES_YAML.read_text())['crazyflies']
     xy = np.array([cf['initialPosition'][:2] for cf in config])
     _, order = linear_sum_assignment(norm(HOMES[:, None, :2] - xy))
@@ -257,7 +265,7 @@ def closest_between(relative, dimensions=3):
 
 
 def separation(t, xyz, dimensions):
-    """Closest approach among all 28 pairs, with the within-tick minima for plotting."""
+    """Closest approach among all robot pairs, with the within-tick minima for plotting."""
     relative = xyz[:, PAIR_I] - xyz[:, PAIR_J]
     closest, fraction = closest_between(relative, dimensions)
     i, k = np.unravel_index(closest.argmin(), closest.shape)
@@ -322,12 +330,12 @@ class Mission:
         self.position = np.repeat(HOMES[None], STEPS + 1, axis=0)
         self.xyz = np.empty_like(self.position)
         self.last = -1
-        self.phase = np.full((STEPS + 1, 8), 'rest', dtype='<U10')
-        self.task = np.full((STEPS + 1, 8), '', dtype='<U3')
+        self.phase = np.full((STEPS + 1, FLEET_SIZE), 'rest', dtype='<U10')
+        self.task = np.full((STEPS + 1, FLEET_SIZE), '', dtype='<U3')
         self.dest = list(HOME.values())
-        self.available = np.zeros(8, dtype=int)
-        self.arrival = np.zeros(8, dtype=int)
-        self.work_end = np.zeros(8, dtype=int)
+        self.available = np.zeros(FLEET_SIZE, dtype=int)
+        self.arrival = np.zeros(FLEET_SIZE, dtype=int)
+        self.work_end = np.zeros(FLEET_SIZE, dtype=int)
 
     def observe(self, s, robot, t, seconds):
         # The hidden damage index enters only the observation generator.
@@ -360,7 +368,7 @@ class Mission:
 
     def reserve(self, i, target, t, latest=STEPS, candidates=None):
         """Delay departure or pass above traffic. Parked aircraft keep their positions."""
-        other = [k for k in range(8) if k != i]
+        other = [k for k in range(FLEET_SIZE) if k != i]
         until = max(self.arrival)
         best = None
         if candidates is None:
@@ -434,9 +442,12 @@ class Mission:
                 home = HOME[ROBOTS[i]]
                 return STEPS - dwell(s) * HZ - min(map(len, trajectories(s, home)))
 
-            # Keep the usual minimum-travel assignment, but prioritize a repair
-            # if only one aircraft can still service it and get home in time.
+            # With three scouts, inspect jobs with longer potential repairs
+            # earlier. Only the service duration is known, not the damage.
             costs = np.array([[travel(i, s) for s in sites] for i in free])
+            if role == 'L':
+                costs -= HZ * np.array([JOBS[s]['repair_s'] for s in sites])
+            # Prioritize a repair if only one aircraft can still return on time.
             for col, s in enumerate(sites):
                 if role == 'R':
                     eligible = [i for i in REPAIRERS
@@ -506,7 +517,7 @@ class Mission:
         returns = [w['home_s'] for w in workload.values()]
         data = dict(seed=self.seed, duration_s=n/HZ, passed=False, drones=drones, pois=pois,
                     sensing_low_s=duty['L'], sensing_high_s=duty['H'], repair_s=duty['R'],
-                    concurrent_service_s=float(np.all(self.phase[:n, 6:] == 'repair', axis=1).sum()/HZ),
+                    concurrent_service_s=float(np.all(self.phase[:n, REPAIRERS] == 'repair', axis=1).sum()/HZ),
                     classified=len(self.decisions), completed_repairs=len(self.repairs),
                     repaired=len(self.repairs), last_return_s=None if None in returns else max(returns),
                     workload=workload, events=self.events)
@@ -584,6 +595,42 @@ class SwarmShutdown(RuntimeError):
     """The ROS shutdown handler owns the vehicles."""
 
 
+class TrajectoryCSV:
+    """Stream rows during the run so an interrupted trial is still usable."""
+
+    def __init__(self, stream, ids, mode, start):
+        self.stream = stream
+        self.writer = csv.writer(stream)
+        self.ids = ids
+        self.mode = mode
+        self.start = start
+        self.sample = 0
+        self.writer.writerow(['mode', 'sample', 'elapsed_s', 'mission_s', 'cf_id', 'robot',
+                              'depot', 'stage', 'phase', 'target', 'x_m', 'y_m', 'z_m',
+                              'ref_x_m', 'ref_y_m', 'ref_z_m',
+                              'cmd_vx_m_s', 'cmd_vy_m_s', 'cmd_vz_m_s'])
+
+    def record(self, now, stage, positions, reference, velocity=None, mission=None, tick=None):
+        if self.writer is None:
+            return
+        elapsed = round(now - self.start, 6)
+        time_s = tick / HZ if tick is not None else ''
+        try:
+            for i, (robot, cf_id) in enumerate(zip(ROBOTS, self.ids)):
+                phase = mission.phase[tick, i] if mission is not None else stage
+                target = mission.task[tick, i] if mission is not None else ''
+                cmd = velocity[i] if velocity is not None else ('', '', '')
+                self.writer.writerow([self.mode, self.sample, elapsed, time_s, cf_id, robot,
+                                      HOME[robot], stage, phase, target, *positions[i], *reference[i], *cmd])
+            self.sample += 1
+            if self.sample % HZ == 0:
+                self.stream.flush()
+        except OSError as exc:
+            # A full disk must not interrupt control or prevent landing.
+            self.writer = None
+            print(f"CSV recording stopped: {exc}", flush=True)
+
+
 class CrazyflieFleet:
     def __init__(self, ids, sim, options):
         from pycrazyswarm import Crazyswarm
@@ -607,6 +654,7 @@ class CrazyflieFleet:
 
         self.sim = sim
         self.recovering = False
+        self.recorder = None
         self.swarm = ExperimentSwarm(crazyflies_yaml=str(CRAZYFLIES_YAML), args=options)
         self.clock = self.swarm.timeHelper
         self.cfs = [self.swarm.allcfs.crazyfliesById[i] for i in ids]
@@ -625,9 +673,24 @@ class CrazyflieFleet:
     def positions(self):
         self.check_operator()
         p = np.array([cf.position() for cf in self.cfs], dtype=float)
-        if p.shape != (8, 3) or not np.isfinite(p).all():
+        if p.shape != HOMES.shape or not np.isfinite(p).all():
             raise RuntimeError("Invalid fleet positions")
         return p
+
+    def wait_high_level(self, duration, stage, goal):
+        """Sample onboard maneuvers without sending low-level setpoints."""
+        if self.recorder is None:
+            self.clock.sleep(duration)
+            return
+        start = self.time()
+        for k in range(round(duration * HZ)):
+            now = self.time()
+            if not self.sim and now >= start + duration:
+                break
+            self.recorder.record(now, stage, self.positions(), goal)
+            delay = 1. / HZ if self.sim else start + (k+1)/HZ - self.time()
+            if delay > 0:
+                self.clock.sleep(delay)
 
     def takeoff(self, mission):
         # Each pad can have its own elevation and XY offset from the depot.
@@ -646,7 +709,7 @@ class CrazyflieFleet:
         self.swarm.airborne = True
         for cf, home in zip(self.cfs, HOMES):
             cf.takeoff(targetHeight=float(home[2]), duration=2.5)
-        self.clock.sleep(3.0)
+        self.wait_high_level(3., 'takeoff', hover)
         self.transfer_to(len(self.approach) - 1)
 
     def transfer_to(self, end):
@@ -654,7 +717,8 @@ class CrazyflieFleet:
         while self.approach_step != end:
             i = self.approach_step
             j = i + (1 if end > i else -1)
-            self.track(self.positions(), self.approach[i], self.approach[j])
+            self.track(self.positions(), self.approach[i], self.approach[j],
+                       'to_depot' if j > i else 'to_pad')
             self.approach_step = j
 
     def command(self, u):
@@ -668,29 +732,35 @@ class CrazyflieFleet:
     def land(self):
         self.transfer_to(0)
         # Explicit handoff from streaming to onboard high-level commands.
-        self.command(np.zeros((8, 3)))
+        self.command(np.zeros_like(HOMES))
         for cf in self.cfs:
             self.check_operator()
             cf.notifySetpointsStop(remainValidMillisecs=100)
-        self.clock.sleep(.15)
-        for cf, pad in zip(self.cfs, self.pads):
+        self.clock.sleep(3 * (1. / HZ))
+        goals = self.pads.copy()
+        goals[:, 2] += .04
+        for cf, goal in zip(self.cfs, goals):
             self.check_operator()
-            cf.land(targetHeight=float(pad[2] + .04), duration=3.)
+            cf.land(targetHeight=float(goal[2]), duration=3.)
         # The simulated firmware enters IDLE at the trajectory endpoint. Its
         # position is undefined if the simulator advances HIGH_POLY past it.
-        self.clock.sleep(3. if self.sim else 3.5)
+        self.wait_high_level(3. if self.sim else 3.5, 'landing', goals)
         if self.sim:
             for cf in self.cfs:
                 cf.stop()
         self.swarm.airborne = False
+        if self.recorder:
+            self.recorder.record(self.time(), 'landed', self.positions(), goals)
 
-    def track(self, p, start, end):
+    def track(self, p, start, end, stage='recovery', mission=None, tick=None):
         # Single integrator with feedforward velocity and feedback on the
         # measured position error. Check the entire predicted step before use.
         u = HZ * (end - start) + 3. * (start - p)
         u *= np.minimum(1., MAX_SPEED / np.maximum(norm(u), 1e-9))[:, None]
         check_motion(p, p + u / HZ)
         self.command(u)
+        if self.recorder:
+            self.recorder.record(self.time(), stage, p, start, u, mission, tick)
         self.step()
 
     def recover(self, mission):
@@ -768,8 +838,9 @@ def draw_allocations(ax, t, robots, phases, targets, workload):
         ax.text(1.017, row, f'{sum(totals.values()):g} s', transform=ax.get_yaxis_transform(),
                 va='center', fontsize=10.5, weight='semibold', color=dark)
     ax.text(1.017, 1.023, 'On site', transform=ax.transAxes, color=MUTED, fontsize=10, weight='semibold')
-    for edge in [3.5, 5.5]:
-        ax.axhline(edge, color=GRID, lw=1)
+    for row in range(1, len(robots)):
+        if robots[row][0] != robots[row-1][0]:
+            ax.axhline(row - .5, color=GRID, lw=1)
     ax.set_xlabel('Mission time (s)', labelpad=6, color=MUTED)
 
 
@@ -837,12 +908,17 @@ def plot_allocations(path, mission, summary):
     plt.close(fig)
 
 
-def execute(mission, fleet):
+def execute(mission, fleet, recorder=None):
     """Advance the scheduler once per feedback sample, in all three modes."""
     if fleet is None:
         for t in range(STEPS + 1):
             mission.tick(t, mission.position[t])
+            if recorder:
+                p = mission.position[t]
+                u = (mission.position[t+1] - p) * HZ if t < STEPS else None
+                recorder.record(t/HZ, 'mission', p, p, u, mission, t)
         return
+    fleet.recorder = recorder
     fleet.takeoff(mission)
     for t in range(STEPS + 1):
         p = fleet.positions()
@@ -850,19 +926,23 @@ def execute(mission, fleet):
         check_motion(previous, p)
         mission.tick(t, p)
         if t < STEPS:
-            fleet.track(p, mission.position[t], mission.position[t+1])
+            fleet.track(p, mission.position[t], mission.position[t+1], 'mission', mission, t)
+        elif recorder:
+            recorder.record(fleet.time(), 'mission', p, mission.position[t], mission=mission, tick=t)
     if np.allclose(mission.position[-1], HOMES):
         fleet.land()
     else:
         fleet.recover(mission)
 
 
-def run(fleet, seed, ids, log=None, plot=None, trace=None):
+def run(fleet, seed, ids, log=None, plot=None, trace=None, csv_file=None):
     mission = Mission(seed)
     started = fleet.time() if fleet else 0.
+    mode = 'offline' if fleet is None else ('sim' if fleet.sim else 'flight')
+    recorder = TrajectoryCSV(csv_file, ids, mode, started) if csv_file else None
     result = 'interrupted'
     try:
-        execute(mission, fleet)
+        execute(mission, fleet, recorder)
         result = 'completed'
     except SwarmShutdown:
         result = 'swarm_shutdown'
@@ -907,13 +987,15 @@ def main():
                       help='run the ideal single-integrator model')
     mode.add_argument('--sim', action='store_true', help='run the Crazyswarm simulator')
     mode.add_argument('--flight', action='store_true', help='connect to the launched lab fleet')
-    parser.add_argument('--ids', type=int, nargs=8, metavar='ID',
-                        help='override automatic pad matching in L1 L2 L3 L4 H1 H2 R1 R2 order')
+    parser.add_argument('--ids', type=int, nargs=FLEET_SIZE, metavar='ID',
+                        help='override automatic pad matching in L1 L2 L4 H1 H2 R1 R2 order')
     parser.add_argument('--seed', type=int, default=CFG['seed'])
     parser.add_argument('--log', type=Path,
                         help='write decisions, service and per-ID workload as JSON')
     parser.add_argument('--plot', type=Path, help='write chart.png and the allocation timeline as chart.svg')
     parser.add_argument('--trace', type=Path, help='write measured positions, phases and setpoints as NPZ')
+    parser.add_argument('--csv', type=Path, metavar='FILE',
+                        help='record positions, references, velocity commands and tasks per drone')
     # These options are forwarded to the repository simulator.
     parser.add_argument('--vis', choices=('mpl', 'vispy', 'null'), default='mpl')
     parser.add_argument('--video', help='Crazyswarm simulator video path (vispy backend)')
@@ -921,11 +1003,11 @@ def main():
     if args.ids is None:
         # Keep the ideal model usable as a standalone script outside ROS.
         if args.offline and not CRAZYFLIES_YAML.is_file():
-            args.ids = (1, 2, 3, 4, 6, 7, 8, 9)
+            args.ids = (4, 7, 8, 6, 2, 9, 1)
         else:
             args.ids = default_ids()
-    if len(set(args.ids)) != 8 or any(i < 0 or i > 255 for i in args.ids):
-        parser.error('--ids requires eight distinct radio IDs in [0, 255]')
+    if len(set(args.ids)) != FLEET_SIZE or any(i < 0 or i > 255 for i in args.ids):
+        parser.error(f'--ids requires {FLEET_SIZE} distinct radio IDs in [0, 255]')
     if args.seed < 0:
         parser.error('seed must be nonnegative')
     if args.video and not (args.sim and args.vis == 'vispy'):
@@ -934,7 +1016,7 @@ def main():
         parser.error('--plot requires a .png file')
     if args.trace and args.trace.suffix != '.npz':
         parser.error('--trace requires a .npz file')
-    outputs = [path for path in (args.log, args.plot, args.trace) if path]
+    outputs = [path for path in (args.log, args.plot, args.trace, args.csv) if path]
     if args.plot:
         outputs.append(args.plot.with_suffix('.svg'))
     if args.video:
@@ -950,8 +1032,9 @@ def main():
         if args.video:
             options += ['--video', args.video]
         fleet = CrazyflieFleet(args.ids, args.sim, options)
-    if not run(fleet, args.seed, args.ids, args.log, args.plot, args.trace):
-        raise SystemExit(1)
+    with (args.csv.open('w', newline='', encoding='utf-8') if args.csv else nullcontext()) as stream:
+        if not run(fleet, args.seed, args.ids, args.log, args.plot, args.trace, stream):
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

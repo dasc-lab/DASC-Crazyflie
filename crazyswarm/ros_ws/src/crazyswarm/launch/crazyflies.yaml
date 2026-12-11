@@ -14,13 +14,6 @@ crazyflies:
   - 0.0
   type: defaultSingleMarker
 - channel: 2
-  id: 3
-  initialPosition:
-  - 2.38962
-  - 1.1882
-  - 0.0
-  type: defaultSingleMarker
-- channel: 2
   id: 4
   initialPosition:
   - -0.686992

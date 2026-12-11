@@ -9,10 +9,10 @@ crazyflies:
     initialPosition: [2.40363,0.37305, 0.0]
     type: defaultSingleMarker
 
-  - id: 3
-    channel: 2
-    initialPosition: [2.38962,1.1882 , 0.0]
-    type: defaultSingleMarker
+  # - id: 3
+  #   channel: 2
+  #   initialPosition: [2.38962,1.1882 , 0.0]
+  #   type: defaultSingleMarker
 
   - id: 4
     channel: 2
