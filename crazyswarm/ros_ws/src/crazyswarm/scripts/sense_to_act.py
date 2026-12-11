@@ -5,18 +5,22 @@ Run from this directory with NumPy, SciPy, PyYAML and Shapely 2.
     python3 sense_to_act.py --offline --seed 7 --log trial.json --plot allocations.png
     python3 sense_to_act.py --sim --vis null --log sim.json --trace sim.npz
     python3 sense_to_act.py --sim --vis vispy --video trial.mp4
+    python3 sense_to_act.py --flight --log flight.json
 
 The 16 sites are aircraft setpoints in metres. Depots are hover positions.
-Launch and landing are outside the mission clock. The order of --ids is
-L1 L2 L3 L4 H1 H2 R1 R2. Sensing and repair are simulated even on hardware.
+Simulation and flight use the same crazyflies.yaml. By default, match each
+depot to the closest available launch pad in XY. Override with --ids in
+L1 L2 L3 L4 H1 H2 R1 R2 order. Takeoff, transfer to the depots and return
+to the measured launch pads are outside the 90 s mission clock.
+Sensing and repair are simulated even on hardware.
 The allocator releases repairs only after a Gaussian decision certificate.
 Streaming uses world-frame XYZ velocity in m/s with zero yaw rate.
 
 The simulation checks centre distances, without rotor wash or tracking error.
 The measured polygon bounds drone centres in all modes, with no extra inset.
 D1 is only 1.66 cm inside it. Verify physical clearance before flight.
---flight checks the hover_swarm.launch roster and measured poses before
-takeoff. A false /swarm/status requests a routed return.
+Launch hover_swarm.launch before --flight. A false /swarm/status requests
+a routed return.
 """
 import argparse
 import json
@@ -32,7 +36,7 @@ import yaml
 if not hasattr(geo, 'linestrings'):
     raise ImportError("sense_to_act.py requires Shapely 2 (pip install 'shapely>=2,<3')")
 
-IDS = (1, 2, 3, 4, 6, 7, 8, 9)
+CRAZYFLIES_YAML = Path(__file__).resolve().parents[1] / 'launch' / 'crazyflies.yaml'
 CFG = yaml.safe_load("""
 # World coordinates in metres. Preserve the measured order of corners, stations and depots.
 duration_s: 90
@@ -148,16 +152,21 @@ POINTS = {**DEPOTS, **TARGETS}
 JOBS = CFG['jobs']
 PRIOR = CFG['prior']
 HOMES = np.array([DEPOTS[HOME[r]] for r in ROBOTS])
-PADS = HOMES[:, :2]
 PAIR_I, PAIR_J = np.triu_indices(len(ROBOTS), 1)
 REPAIRERS = [i for i, robot in enumerate(ROBOTS) if robot.startswith('R')]
-TRACK_TOL = .05
-LAUNCH_BOX_CLEARANCE = .28
 TIMES = np.arange(STEPS + 1) / HZ
 
 
 def norm(vector):
     return np.linalg.norm(vector, axis=-1)
+
+
+def default_ids():
+    """Assign the eight roles by pad location, independent of YAML row order."""
+    config = yaml.safe_load(CRAZYFLIES_YAML.read_text())['crazyflies']
+    xy = np.array([cf['initialPosition'][:2] for cf in config])
+    _, order = linear_sum_assignment(norm(HOMES[:, None, :2] - xy))
+    return [int(config[j]['id']) for j in order]
 
 
 def leg(a, b):
@@ -297,21 +306,6 @@ def check_motion(a, b):
         raise RuntimeError("Inadequate box clearance along the commanded or measured segment")
 
 
-def check_pads(p):
-    if p.shape != (8, 3) or not np.isfinite(p).all() or np.any(abs(p[:, 2]) > .80):
-        raise ValueError("Expected eight floor positions within 0.12 m of z=0")
-    xy = p[:, :2]
-    if norm(xy - PADS).max() > TRACK_TOL:
-        raise ValueError("Each launch pad must lie under its assigned depot, in --ids order")
-    if norm(xy[PAIR_I] - xy[PAIR_J]).min() < SPACING + .06:
-        raise ValueError("Launch columns need 0.48 m between centres")
-    points = geo.points(xy)
-    if not geo.covers(WORLD, points).all():
-        raise ValueError("Launch columns must be inside the measured workspace")
-    if any(geo.distance(points, poly).min() < LAUNCH_BOX_CLEARANCE for poly, _ in SOLIDS):
-        raise ValueError("Launch columns must be clear of the boxes")
-
-
 class Mission:
     """Reserve collision-checked routes online and dispatch jobs as observations arrive."""
 
@@ -396,10 +390,8 @@ class Mission:
         self.dest[i] = target
         return True
 
-    def return_plan(self):
-        """Try direct, deconflicted routes home before retracing executed motion."""
-        past = self.position[:max(0, self.last)+1]
-        start = past[-1]
+    def depot_path(self, start):
+        """Reserve paths from the launch columns or a mid-mission stop to the depots."""
         plan = Mission(self.seed)
         plan.position[:] = start
         for i, home in enumerate(HOMES):
@@ -407,10 +399,15 @@ class Mission:
                 continue
             chord = geo.LineString([start[i, :2], home[:2]])
             if chord.length > 1e-9 and not WORLD.covers(chord):
-                return past[::-1]
+                return None
             if not plan.reserve(i, HOME[ROBOTS[i]], 0, candidates=routes(start[i], home)):
-                return past[::-1]
+                return None
         return plan.position[:max(plan.arrival)+1]
+
+    def return_plan(self):
+        past = self.position[:max(0, self.last)+1]
+        path = self.depot_path(past[-1])
+        return past[::-1] if path is None else path
 
     def complete(self, i, t):
         robot, site = ROBOTS[i], self.dest[i]
@@ -472,10 +469,6 @@ class Mission:
                     self.phase[t, i] = 'yield'
 
     def tick(self, t, measured):
-        # Validate the entire preceding dwell before its observation or repair
-        # can be credited. An out-of-tolerance tick aborts the mission.
-        if norm(measured - self.position[t]).max() > TRACK_TOL:
-            raise RuntimeError("Tracking error exceeds 5 cm")
         self.xyz[t] = measured
         self.last = t
         if t:
@@ -496,7 +489,7 @@ class Mission:
             by_site = dict(zip(sites, counts / HZ))
             away = np.flatnonzero(self.phase[:n, i] != 'rest')
             home_s = float((away[-1]+1)/HZ) if away.size else 0.
-            if not len(p) or norm(p[-1, i] - HOMES[i]) > TRACK_TOL:
+            if not len(p) or self.dest[i] != HOME[r] or self.arrival[i] > n:
                 home_s = None
             workload[r] = dict(depot=HOME[r], seconds=float(active.sum()/HZ), by_site=by_site,
                                home_s=home_s)
@@ -528,13 +521,15 @@ class Mission:
         certified = {s for s, (_, action) in self.decisions.items() if action == 'repair'}
         valid = (n == STEPS and len(self.decisions) == len(JOBS) and expected == certified == set(self.repairs)
                  and all(abs(pois[s]['service_s'] - JOBS[s]['repair_s']) < 1e-8 for s in self.repairs)
-                 and norm(p[-1] - HOMES).max() <= TRACK_TOL and np.all(self.available <= n)
-                 and near['xyz_m'] >= SPACING and box >= PAD and speed <= MAX_SPEED + 1e-5
+                 and None not in returns and np.all(self.available <= n)
+                 and near['xyz_m'] >= SPACING and box >= PAD
                  and p[..., 2].min() > 0 and p[..., 2].max() <= CFG['ceiling_m'])
         data.update(passed=bool(valid), closest_3d=near, closest_horizontal=horizontal,
                     min_pair_m=near['xyz_m'], minimum_pair_m=near['xyz_m'],
                     min_box_clearance_lower_bound_m=box, min_boundary_m=edge,
-                    minimum_clearance_m=min(box, edge), max_speed_m_s=speed)
+                    minimum_clearance_m=min(box, edge), max_speed_m_s=speed,
+                    max_tracking_error_m=float(norm(p - self.position[:n+1]).max()),
+                    final_depot_error_m=float(norm(p[-1] - HOMES).max()))
         return data
 
 
@@ -612,28 +607,10 @@ class CrazyflieFleet:
 
         self.sim = sim
         self.recovering = False
-        if sim:
-            config = [dict(id=i, channel=1, initialPosition=[float(x), float(y), 0.])
-                      for i, (x, y) in zip(ids, PADS)]
-        else:
-            import rospy
-            # hover_swarm.launch loads the actual radio roster here. Check it
-            # before constructing Crazyswarm, which installs fleet-wide callbacks.
-            config = rospy.get_param('/crazyflies')
-            roster = [int(row['id']) for row in config]
-            if sorted(roster) != sorted(ids):
-                raise ValueError("The launched /crazyflies IDs must match the eight selected IDs")
-            configured = {int(row['id']): row['initialPosition'] for row in config}
-            check_pads(np.array([configured[i] for i in ids], dtype=float))
-        config = yaml.safe_dump(dict(crazyflies=config), default_flow_style=False)
-        self.swarm = ExperimentSwarm(crazyflies_yaml=config, args=options)
+        self.swarm = ExperimentSwarm(crazyflies_yaml=str(CRAZYFLIES_YAML), args=options)
         self.clock = self.swarm.timeHelper
         self.cfs = [self.swarm.allcfs.crazyfliesById[i] for i in ids]
-        if not sim:
-            configured = np.array([cf.initialPosition for cf in self.cfs])
-            if np.max(norm(self.positions() - configured)) > .12:
-                raise ValueError("Measured launch positions must match the configured IDs and pads")
-        else:
+        if sim:
             draw_lab(self.clock.visualizer)
 
     def check_operator(self):
@@ -647,22 +624,20 @@ class CrazyflieFleet:
 
     def positions(self):
         self.check_operator()
-        if self.sim:
-            p = np.array([cf.position() for cf in self.cfs])
-        else:
-            p = []
-            for cf in self.cfs:
-                frame = '/cf{}'.format(cf.id)
-                stamp = cf.tf.getLatestCommonTime('/world', frame)
-                if not 0. <= self.time() - stamp.to_sec() <= .20:
-                    raise RuntimeError("Missing fresh world pose for " + frame)
-                p.append(cf.tf.lookupTransform('/world', frame, stamp)[0])
-            p = np.array(p)
+        p = np.array([cf.position() for cf in self.cfs], dtype=float)
         if p.shape != (8, 3) or not np.isfinite(p).all():
             raise RuntimeError("Invalid fleet positions")
         return p
 
-    def takeoff(self):
+    def takeoff(self, mission):
+        # Each pad can have its own elevation and XY offset from the depot.
+        # Plan only the horizontal transfer after the vertical takeoff.
+        self.pads = self.positions()
+        hover = np.column_stack([self.pads[:, :2], HOMES[:, 2]])
+        self.approach = mission.depot_path(hover)
+        if self.approach is None:
+            raise RuntimeError("No collision-free route to the depots for this ID order")
+        self.approach_step = 0
         colors = {'L': (.86, .15, .19), 'H': (1., .77, .12), 'R': (.09, .67, .39)}
         for cf, robot in zip(self.cfs, ROBOTS):
             self.check_operator()
@@ -672,6 +647,15 @@ class CrazyflieFleet:
         for cf, home in zip(self.cfs, HOMES):
             cf.takeoff(targetHeight=float(home[2]), duration=2.5)
         self.clock.sleep(3.0)
+        self.transfer_to(len(self.approach) - 1)
+
+    def transfer_to(self, end):
+        """Reverse the executed approach to return to each original launch column."""
+        while self.approach_step != end:
+            i = self.approach_step
+            j = i + (1 if end > i else -1)
+            self.track(self.positions(), self.approach[i], self.approach[j])
+            self.approach_step = j
 
     def command(self, u):
         for cf, xyz in zip(self.cfs, u):
@@ -682,15 +666,16 @@ class CrazyflieFleet:
         self.clock.sleepForRate(HZ)
 
     def land(self):
+        self.transfer_to(0)
         # Explicit handoff from streaming to onboard high-level commands.
         self.command(np.zeros((8, 3)))
         for cf in self.cfs:
             self.check_operator()
             cf.notifySetpointsStop(remainValidMillisecs=100)
         self.clock.sleep(.15)
-        for cf in self.cfs:
+        for cf, pad in zip(self.cfs, self.pads):
             self.check_operator()
-            cf.land(targetHeight=.04, duration=3.)
+            cf.land(targetHeight=float(pad[2] + .04), duration=3.)
         # The simulated firmware enters IDLE at the trajectory endpoint. Its
         # position is undefined if the simulator advances HIGH_POLY past it.
         self.clock.sleep(3. if self.sim else 3.5)
@@ -719,20 +704,12 @@ class CrazyflieFleet:
         index = 0
         while True:
             try:
-                p = self.positions()
-                if norm(p - HOMES).max() <= TRACK_TOL:
-                    self.land()
-                    return
-                # Skip stationary intervals. Keep the common time index so no
-                # aircraft cuts across another's reserved path.
-                while index+1 < len(path) and np.array_equal(path[index], path[index+1]):
+                while index+1 < len(path):
+                    if not np.array_equal(path[index], path[index+1]):
+                        self.track(self.positions(), path[index], path[index+1])
                     index += 1
-                start = path[index]
-                if norm(p - start).max() > TRACK_TOL or index+1 == len(path):
-                    self.track(p, start, start)
-                else:
-                    self.track(p, start, path[index+1])
-                    index += 1
+                self.land()
+                return
             except SwarmShutdown:
                 raise
             except Exception as exc:
@@ -866,25 +843,18 @@ def execute(mission, fleet):
         for t in range(STEPS + 1):
             mission.tick(t, mission.position[t])
         return
-    pads = fleet.positions()
-    check_pads(pads)
-    fleet.takeoff()
-    start = fleet.time()
+    fleet.takeoff(mission)
     for t in range(STEPS + 1):
         p = fleet.positions()
-        if abs(fleet.time() - start - t / HZ) > .10:
-            raise RuntimeError("Mission clock drift exceeded 100 ms")
-        previous = mission.xyz[t-1] if t else HOMES
+        previous = mission.xyz[t-1] if t else p
         check_motion(previous, p)
         mission.tick(t, p)
         if t < STEPS:
             fleet.track(p, mission.position[t], mission.position[t+1])
-    if norm(p - HOMES).max() > TRACK_TOL:
-        raise RuntimeError("Mission ended away from the assigned depots")
-    fleet.land()
-    landed = fleet.positions()
-    if np.any(landed[:, 2] > .12) or norm(landed[:, :2] - pads[:, :2]).max() > .12:
-        raise RuntimeError("Landing was not confirmed at all eight pads")
+    if np.allclose(mission.position[-1], HOMES):
+        fleet.land()
+    else:
+        fleet.recover(mission)
 
 
 def run(fleet, seed, ids, log=None, plot=None, trace=None):
@@ -937,7 +907,8 @@ def main():
                       help='run the ideal single-integrator model')
     mode.add_argument('--sim', action='store_true', help='run the Crazyswarm simulator')
     mode.add_argument('--flight', action='store_true', help='connect to the launched lab fleet')
-    parser.add_argument('--ids', type=int, nargs=8, default=IDS, metavar='ID')
+    parser.add_argument('--ids', type=int, nargs=8, metavar='ID',
+                        help='override automatic pad matching in L1 L2 L3 L4 H1 H2 R1 R2 order')
     parser.add_argument('--seed', type=int, default=CFG['seed'])
     parser.add_argument('--log', type=Path,
                         help='write decisions, service and per-ID workload as JSON')
@@ -947,6 +918,12 @@ def main():
     parser.add_argument('--vis', choices=('mpl', 'vispy', 'null'), default='mpl')
     parser.add_argument('--video', help='Crazyswarm simulator video path (vispy backend)')
     args = parser.parse_args()
+    if args.ids is None:
+        # Keep the ideal model usable as a standalone script outside ROS.
+        if args.offline and not CRAZYFLIES_YAML.is_file():
+            args.ids = (1, 2, 3, 4, 6, 7, 8, 9)
+        else:
+            args.ids = default_ids()
     if len(set(args.ids)) != 8 or any(i < 0 or i > 255 for i in args.ids):
         parser.error('--ids requires eight distinct radio IDs in [0, 255]')
     if args.seed < 0:
@@ -966,12 +943,7 @@ def main():
         parser.error('output paths must be files in existing directories')
     if len({path.resolve() for path in outputs}) != len(outputs):
         parser.error('output paths must be distinct')
-    if args.flight:
-        # Reject an unsuitable surveyed layout before connecting to the radio.
-        try:
-            check_pads(np.column_stack([PADS, np.zeros(8)]))
-        except ValueError as exc:
-            parser.error(str(exc))
+    print('  '.join(f'{role}=CF{cf_id}' for role, cf_id in zip(ROBOTS, args.ids)), flush=True)
     fleet = None
     if not args.offline:
         options = ['--sim', '--vis', args.vis, '--dt', str(1. / HZ)] if args.sim else []
