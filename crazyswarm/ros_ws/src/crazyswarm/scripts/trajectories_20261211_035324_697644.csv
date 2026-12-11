@@ -1,0 +1,1 @@
+mode,sample,elapsed_s,mission_s,cf_id,robot,depot,stage,phase,target,x_m,y_m,z_m,ref_x_m,ref_y_m,ref_z_m,cmd_vx_m_s,cmd_vy_m_s,cmd_vz_m_s

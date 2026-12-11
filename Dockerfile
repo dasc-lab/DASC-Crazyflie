@@ -44,10 +44,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
   
 RUN pip install --ignore-installed PyYAML
-RUN pip install pytest scipy matplotlib numpy cfclient 
-RUN python3 -m pip install -U jax jaxlib
+RUN pip install pytest scipy matplotlib numpy cfclient "shapely>=2,<3"
+# RUN python3 -m pip install -U jax jaxlib
 RUN python3 -m pip install cvxpy
-RUN pip install "cvxpy[CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS]"
+# RUN pip install "cvxpy[CVXOPT,GLOP,GLPK,GUROBI,MOSEK,PDLP,SCIP,XPRESS]"
 
 
 

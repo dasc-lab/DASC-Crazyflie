@@ -1,22 +1,22 @@
 crazyflies:
   - id: 1
-    channel: 1
-    initialPosition: [0.0, 0.0, 0.0]
+    channel: 2
+    initialPosition: [2.301, -0.312, 0.0]
     type: defaultSingleMarker
 
   - id: 2
-    channel: 1
-    initialPosition: [1.0,  0.0, 0.0]
+    channel: 2
+    initialPosition: [2.578, 0.318, 0.0]
     type: defaultSingleMarker
 
-  - id: 3
-    channel: 1
-    initialPosition: [1.0,-1.0 , 0.0]
-    type: defaultSingleMarker
+  # - id: 3
+  #   channel: 2
+  #   initialPosition: [2.38962,1.1882 , 0.0]
+  #   type: defaultSingleMarker
 
   - id: 4
-    channel: 1
-    initialPosition: [0.0, -1.0 , -0.02]
+    channel: 2
+    initialPosition: [-0.523, -1.820, -0.02]
     type: defaultSingleMarker
 
   # - id: 5
@@ -26,38 +26,38 @@ crazyflies:
 
   - id: 6
     channel: 5
-    initialPosition: [-1.0, 0.0 , 0.0]
+    initialPosition: [0.154, -1.925, 0.390768]
     type: defaultSingleMarker
 
   - id: 7
     channel: 5
-    initialPosition: [-1.0,1.0, 0.0]
+    initialPosition: [0.979, -1.973, 0.409815]
     type: defaultSingleMarker
 
-  # - id: 8
-  #   channel: 5
-  #   initialPosition: [0.0, 1.0, 0.0]
-  #   type: defaultSingleMarker
+  - id: 8
+    channel: 5
+    initialPosition: [-2.183, 1.442, 0.0]
+    type: defaultSingleMarker
 
   - id: 9
-    channel: 6
-    initialPosition: [1.0, 1.0, 0.0]
+    channel: 5
+    initialPosition: [-2.207, 0.019, 0.0]
     type: defaultSingleMarker
 
-  - id: 10
-    channel: 6
-    initialPosition: [0.0, 1.0, 0.0]
-    type: defaultSingleMarker
+  # - id: 10
+  #   channel: 6
+  #   initialPosition: [0.0, 1.0, 0.0]
+  #   type: defaultSingleMarker
 
   # - id: 11
   #   channel: 6
   #   initialPosition: [1.2, 0.0, 0.0]
   #   type: defaultSingleMarker
 
-  - id: 12
-    channel: 6
-    initialPosition: [-1.0, -1.0, 0.0]
-    type: defaultSingleMarker
+  # - id: 12
+  #   channel: 6
+  #   initialPosition: [-1.0, -1.0, 0.0]
+  #   type: defaultSingleMarker
     
   # - id: 13
   #   channel: 7
